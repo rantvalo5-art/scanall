@@ -65,7 +65,15 @@ jobs:
         # Sale con codigo 1 si NINGUNA moneda devuelve un vencimiento corto: la forma
         # en que esto se muere sin que nadie se entere es quedar en verde meses sin
         # guardar nada.
-        run: python prima_radar.py
+        #
+        # --aviso (2026-11-28, SIN VALIDAR): si la corrida del radar que acaba de terminar
+        # eligio BTC/ETH/SOL dentro de los 46, manda que straddle comprar al mismo chat que
+        # el radar. No cambia la foto ni el CSV; si falla, la foto queda guardada igual.
+        env:
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.DAY_TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.DAY_TELEGRAM_CHAT_ID }}
+        run: python prima_radar.py --aviso
 
       - name: Commitear lo nuevo
         run: |
