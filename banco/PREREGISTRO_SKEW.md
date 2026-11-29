@@ -200,6 +200,14 @@ nunca** — y ésa es la única razón por la que esto existe.
 
 ---
 
+> **NOTA 2026-11-28 — un aviso por Telegram, SIN VALIDAR.** `prima_radar.py --aviso`
+> manda, cuando la corrida del radar elige BTC/ETH/SOL dentro de los 46, qué straddle
+> comprar, cuánto cuesta, el rango de breakeven y la hora de salida (4h). **No cambia nada
+> de este test**: la foto, las columnas de `prima_radar/<MONEDA>.csv`, la selección
+> (`medir_prima.elegir`) y la medición siguen iguales, y el aviso **no muestra pnl**. Las
+> reglas de §5 no se aflojan: el resultado se mira recién en la compuerta. Operar con el
+> aviso antes de eso es decisión del usuario, y por eso va marcado SIN VALIDAR.
+
 # ────────────────── RESULTADOS (debajo de esta línea) ──────────────────
 
 _(en blanco: n = 0 el 2026-09-19. La primera compuerta que se puede correr es la de
