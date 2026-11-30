@@ -241,6 +241,8 @@ def _sb_headers():
 
 
 def fetch_history():
+    """Devuelve (counts, last_seen, ok). ok=False si no se pudo leer la tabla: el caller
+    NO debe tratar eso como "historial vacío", porque sin last_seen no hay cooldowns."""
     since = (datetime.now(timezone.utc) - timedelta(hours=HISTORY_HOURS)).isoformat()
     try:
         r = requests.get(
@@ -258,10 +260,10 @@ def fetch_history():
             ts = datetime.fromisoformat(row["alerted_at"].replace("Z", "+00:00"))
             if key not in last_seen or ts > last_seen[key]:
                 last_seen[key] = ts
-        return counts, last_seen
+        return counts, last_seen, True
     except Exception as e:
         print(f"Supabase fetch_history error: {e}")
-        return {}, {}
+        return {}, {}, False
 
 
 def insert_history(alert_rows):
@@ -2041,7 +2043,9 @@ def main():
     # Snapshot de pares activos en este run (para reconstruir universo histórico)
     insert_pairs_snapshot(pairs)
 
-    counts_history, last_seen = fetch_history()
+    counts_history, last_seen, history_ok = fetch_history()
+    if not history_ok:
+        print("  ⚠ historial ilegible → este run NO manda BEST (sin cooldowns se repetirían)")
     tasks = [(sym, tf) for sym in pairs for tf in INTERVALS]
     per_symbol = {sym: {} for sym in pairs}
     candidates = []
@@ -2124,15 +2128,24 @@ def main():
         reverse=True,
     )
     immediate_sent_alerts = []
-    for a in ranked_imm[:MAX_IMMEDIATE_PER_RUN]:
+    # Sin historial legible no hay cooldowns: mandar acá repetiría el mismo BEST en cada
+    # run mientras dure la caída (pasó el 2026-11-30, ~3 h de timeouts en daytrader_*).
+    # Se prefiere perder avisos a spamear. Candidatos y outcomes siguen su curso.
+    if history_ok:
+        a_enviar = ranked_imm[:MAX_IMMEDIATE_PER_RUN]
+        a_saltar = ranked_imm[MAX_IMMEDIATE_PER_RUN:]
+        motivo = f"tope {MAX_IMMEDIATE_PER_RUN}"
+    else:
+        a_enviar, a_saltar, motivo = [], ranked_imm, "historial ilegible"
+    for a in a_enviar:
         try:
             send_immediate(a, counts_history, per_symbol[a["symbol"]])
             immediate_sent_alerts.append(a)
         except Exception as e:
             print(f"  error envio inmediato {a['symbol']}: {e}")
-    immediate_skipped = max(0, len(ranked_imm) - MAX_IMMEDIATE_PER_RUN)
-    for a in ranked_imm[MAX_IMMEDIATE_PER_RUN:]:
-        print(f"  inmediata saltada (tope {MAX_IMMEDIATE_PER_RUN}): {a['symbol']}")
+    immediate_skipped = len(a_saltar)
+    for a in a_saltar:
+        print(f"  inmediata saltada ({motivo}): {a['symbol']}")
 
     selected = dedupe_and_rank(candidates)
     selected_keys = {(a["symbol"], a["history_tf"]) for a in selected}
