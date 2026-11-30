@@ -12,6 +12,7 @@ Configuración en config.json (raíz del repo). Si falta o está roto, el script
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
@@ -508,10 +509,32 @@ def _sin_token(e):
     return re.sub(r"bot\d{6,12}:[A-Za-z0-9_-]{30,}", "bot***", str(e))
 
 
+def _post_telegram(method, **kwargs):
+    """POST a la API de Telegram que SÍ revisa la respuesta.
+
+    Antes send_telegram no miraba el status: un 429 (rate limit) o un 400 (Markdown roto)
+    se perdían en silencio. Ahora, ante un 429 se espera lo que pide Telegram
+    (parameters.retry_after, tope 30 s) y se reintenta UNA vez; cualquier otro error
+    levanta HTTPError. Ojo: el mensaje de esa excepción trae la URL con el token; quien
+    la imprima tiene que pasarla por _sin_token.
+    """
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
+    r = SESSION.post(url, **kwargs)
+    if r.status_code == 429:
+        try:
+            espera = float(r.json().get("parameters", {}).get("retry_after", 5))
+        except Exception:
+            espera = 5.0
+        time.sleep(min(max(espera, 1.0), 30.0))
+        r = SESSION.post(url, **kwargs)
+    r.raise_for_status()
+    return r
+
+
 def send_telegram(text):
     try:
-        SESSION.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+        _post_telegram(
+            "sendMessage",
             json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
             timeout=10,
         )
@@ -602,19 +625,14 @@ def send_telegram_photo(image_buf, caption):
     if len(caption) > 1024:
         caption = caption[:1020] + "…"
     try:
-        files = {"photo": ("chart.png", image_buf, "image/png")}
+        # bytes y no el BytesIO: si hay reintento por 429, un buffer ya leído mandaría vacío.
+        files = {"photo": ("chart.png", image_buf.getvalue(), "image/png")}
         data = {
             "chat_id": TELEGRAM_CHAT_ID,
             "caption": caption,
             "parse_mode": "Markdown",
         }
-        r = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
-            data=data,
-            files=files,
-            timeout=15,
-        )
-        r.raise_for_status()
+        _post_telegram("sendPhoto", data=data, files=files, timeout=15)
     except Exception as e:
         print(f"  send_telegram_photo error: {_sin_token(e)}")
         # Fallback: si falla la imagen, mando solo el texto para no perder la alerta
@@ -2028,9 +2046,7 @@ def main():
     per_symbol = {sym: {} for sym in pairs}
     candidates = []
     processed = set()
-    immediate_sent_keys = set()
-    immediate_sent_alerts = []  # alertas inmediatas que sí se enviaron, para trackearlas
-    immediate_skipped = 0  # Anti-spam: cuántas inmediatas saltamos por tope
+    _t_scan = time.monotonic()  # para medir cuánto se demora el aviso al mandar al final
 
     # Derivatives: pre-fetch en paralelo, en su propio pool para que corra
     # concurrentemente con el scan de klines. Si DERIV_ENABLED=false, no se hace
@@ -2084,40 +2100,55 @@ def main():
             candidates.append(alert)
             print(f"  {alert['label']} {symbol} score={alert['score']} bucket={alert['bucket']}")
 
-            key = (alert["symbol"], alert["history_tf"])
-            if alert.get("bucket") == "BEST" and key not in immediate_sent_keys:
-                # Anti-spam: tope de inmediatas por run
-                if len(immediate_sent_keys) >= MAX_IMMEDIATE_PER_RUN:
-                    immediate_skipped += 1
-                    print(f"  inmediata saltada (tope {MAX_IMMEDIATE_PER_RUN}): {symbol}")
-                    continue
-                try:
-                    send_immediate(alert, counts_history, per_symbol[symbol])
-                    immediate_sent_keys.add(key)
-                    immediate_sent_alerts.append(alert)
-                except Exception as e:
-                    print(f"  error envio inmediato {symbol}: {e}")
+    print(f"Scan: {time.monotonic() - _t_scan:.0f}s (demora de los avisos BEST)")
 
     if not candidates:
         print("Sin setups en este run.")
-        # Aún sin candidates, las inmediatas (si hubiera) ya se mandaron y se trackearon abajo
-        if immediate_sent_alerts:
-            insert_outcomes(immediate_sent_alerts)
         return
 
-    selected = dedupe_and_rank(candidates)
-    insert_history(selected)
+    # Inmediatos (BEST → "PRIORITY NOW"), D1a portado del swing (swing/screener.py):
+    # antes se mandaban en el orden en que terminaban los threads (≈ azar) y se cortaba al
+    # llegar al tope, así que con >MAX_IMMEDIATE_PER_RUN BEST no salían los mejores. Ahora
+    # se juntan todos y se mandan los de mayor score. El score crudo va primero porque la
+    # CDF de scoring_calibration quedó calibrada con pesos viejos.
+    best_imm = {}
+    for a in candidates:
+        if a.get("bucket") != "BEST":
+            continue
+        k = (a["symbol"], a["history_tf"])
+        if k not in best_imm or a["score"] > best_imm[k]["score"]:
+            best_imm[k] = a
+    ranked_imm = sorted(
+        best_imm.values(),
+        key=lambda a: (a["score"], _normalize_score(a["score"], a["history_tf"]), a["priority"]),
+        reverse=True,
+    )
+    immediate_sent_alerts = []
+    for a in ranked_imm[:MAX_IMMEDIATE_PER_RUN]:
+        try:
+            send_immediate(a, counts_history, per_symbol[a["symbol"]])
+            immediate_sent_alerts.append(a)
+        except Exception as e:
+            print(f"  error envio inmediato {a['symbol']}: {e}")
+    immediate_skipped = max(0, len(ranked_imm) - MAX_IMMEDIATE_PER_RUN)
+    for a in ranked_imm[MAX_IMMEDIATE_PER_RUN:]:
+        print(f"  inmediata saltada (tope {MAX_IMMEDIATE_PER_RUN}): {a['symbol']}")
 
-    # Tracking de outcomes: combinamos selected + inmediatas que NO estén ya en selected
+    selected = dedupe_and_rank(candidates)
     selected_keys = {(a["symbol"], a["history_tf"]) for a in selected}
     extra_immediates = [a for a in immediate_sent_alerts
                         if (a["symbol"], a["history_tf"]) not in selected_keys]
+    # D4 portado del swing: grabar TAMBIÉN las inmediatas enviadas en history, no solo el
+    # top-5. Antes un BEST mandado que quedaba fuera del top-5 (típico RIDING, que la CDF
+    # rankea bajo, o desplazado por FADING) no dejaba cooldown y se re-mandaba en la
+    # corrida siguiente. extra_immediates no se solapa con selected (filtrado por key).
+    insert_history(selected + extra_immediates)
     insert_outcomes(selected + extra_immediates)
 
     riding_count = sum(1 for a in candidates if a["history_tf"] == "RIDING")
     fading_count = sum(1 for a in candidates if a["history_tf"] == "FADING")
     print(f"Total candidatos: {len(candidates)} (RIDING: {riding_count}, FADING: {fading_count})")
-    print(f"Inmediatos enviados: {len(immediate_sent_keys)} | saltados: {immediate_skipped}")
+    print(f"Inmediatos enviados: {len(immediate_sent_alerts)} | saltados: {immediate_skipped}")
     print(f"Top final: {len(selected)}")
 
 
