@@ -3,7 +3,8 @@ Screener simplificado con prioridad real:
 - PRE-BREAK: 5m cerca de romper, volumen creciendo, BB comprimida
 - BREAKOUT: 15m rompe máximo reciente con volumen y expansión
 - RIDING: breakout que sigue subiendo y sosteniendo — se repite cada run
-- FADING: precio devolviendo después de un breakout — avisa una vez para salir
+- FADING: precio devolviendo después de un breakout — aviso de SALIDA, solo si antes se
+  mandó un BEST de ese par (una vez por BEST)
 - HOLD: 15m rompe y sostiene la zonas
 
 Configuración en config.json (raíz del repo). Si falta o está roto, el script aborta.
@@ -164,6 +165,13 @@ FADING_REVERSAL_MIN  = _cfg("fading", "FADING_REVERSAL_MIN")
 FADING_BELOW_ZONE    = _cfg("fading", "FADING_BELOW_ZONE")
 # Pullback "duro" que dispara FADING aunque no haya perforado la zona. Antes hardcoded -0.03.
 FADING_PULLBACK_HARD = _cfg("fading", "FADING_PULLBACK_HARD", default=0.03)
+# FADING solo vale como salida de algo que se avisó: se exige un BEST enviado del par en las
+# últimas N horas. Outcomes nov-2026: FADING tras un BEST → r4h medio -1,1% (mediana -1,6%);
+# FADING suelto → -0,1% (ruido), y era el 81% de las filas de daytrader_outcomes.
+# Tiene que ser <= HISTORY_HOURS (la marca se lee de daytrader_history).
+FADING_AFTER_BEST_SENT_HOURS = _cfg("fading", "AFTER_BEST_SENT_HOURS", default=6)
+# timeframe de la marca que se graba en daytrader_history por cada BEST enviado a Telegram.
+MARCA_BEST_ENVIADO = "BEST_SENT"
 
 BEST_MIN_SCORE      = _cfg("scoring", "BEST_MIN_SCORE")
 STRONG_MIN_SCORE    = _cfg("scoring", "STRONG_MIN_SCORE")
@@ -1043,12 +1051,80 @@ def analyze(symbol, interval):
 
 
 # ── Clasificacion ───────────────────────────────────────────────────────────────
+def _fading_salida(symbol, tf15, last_seen):
+    """Aviso de SALIDA (FADING) para un par del que se mandó un BEST hace poco.
+    Se evalúa en classify_symbol ANTES de los gates de entrada (resistencia 1h, EMA 1h,
+    ATR): esos gates filtran entradas, y justamente cuando el par toca resistencia o la
+    EMA se da vuelta es cuando más importa avisar la salida. Si aplica, gana sobre
+    cualquier entrada del mismo par."""
+    fading_reversal = tf15.get("fading_reversal") or 0.0
+    fading_ok = (
+        tf15.get("riding_bars_since") is not None
+        and tf15["riding_bars_since"] >= 1
+        and fading_reversal <= -FADING_REVERSAL_MIN
+        and (
+            tf15.get("fading_below_zone")
+            or fading_reversal <= -FADING_PULLBACK_HARD
+        )
+        and not tf15.get("breakout")
+    )
+    # Una salida por BEST: tiene que haber un BEST enviado reciente y ningún FADING
+    # desde ese envío.
+    ts_best = last_seen.get((symbol, MARCA_BEST_ENVIADO))
+    ts_fading = last_seen.get((symbol, "FADING"))
+    tras_best = (
+        ts_best is not None
+        and datetime.now(timezone.utc) - ts_best < timedelta(hours=FADING_AFTER_BEST_SENT_HOURS)
+        and (ts_fading is None or ts_fading < ts_best)
+    )
+    if fading_ok and tras_best and not in_cooldown(symbol, "FADING", last_seen):
+        sf = "scoring_fading"
+        base       = _cfg_score(sf, "BASE_SCORE", 5)
+        below_b    = _cfg_score(sf, "BELOW_ZONE_BONUS", 2)
+        pullback_b = _cfg_score(sf, "PULLBACK_SIGNIFICANT_BONUS", 1)
+        voldead_b  = _cfg_score(sf, "VOL_DEAD_BONUS", 1)
+        score = base
+        reasons = [f"devolviendo {abs(fading_reversal):.2%} desde el maximo post-break"]
+        if tf15.get("fading_below_zone"):
+            score += below_b
+            reasons.append("precio perforo la zona de soporte rota — senal de salida")
+        else:
+            score += pullback_b
+            reasons.append("pullback significativo — monitoreá zona de soporte")
+        if not tf15.get("riding_vol_ok"):
+            score += voldead_b
+            reasons.append("volumen tambien cayo — momentum perdido")
+        return {
+            "symbol": symbol,
+            "label": "FADING",
+            "history_tf": "FADING",
+            "score": score,
+            "priority": 4,
+            "bucket": "WATCH",
+            "reasons": reasons,
+            "late": False,
+            "timeframe": "15m",
+            "immediate": bool(tf15.get("fading_below_zone")),
+            "price": tf15["price"],
+            "ref_price": tf15.get("post_break_high"),
+            "obv_slope": tf15.get("obv_slope"),
+            "cvd_ratio": tf15.get("cvd_ratio"),
+            "recent_long_ok": tf15.get("recent_long_ok"),
+        }
+    return None
+
+
 def classify_symbol(symbol, tf_map, counts_history, last_seen):
     tf5 = tf_map.get("5m") or {}
     tf15 = tf_map.get("15m") or {}
     tf1h = tf_map.get("1h") or {}
     if not tf5 or not tf15 or not tf1h:
         return None
+    if ACTIVE_SIGNALS_FADING:
+        salida = _fading_salida(symbol, tf15, last_seen)
+        if salida:
+            salida["candle_status"] = tf15.get("candle_status", "closed")
+            return salida
     tf4h = tf_map.get("4h") or {}
     _tf4_up = tf4h.get("ema_trend_up", True)  # fail-safe: 4h ausente => no bloquear
 
@@ -1644,54 +1720,6 @@ def classify_symbol(symbol, tf_map, counts_history, last_seen):
                 "recent_long_ok": tf15.get("recent_long_ok"),
             })
 
-    # ── FADING ─────────────────────────────────────────────────────────────────
-    if _trad_signals_eligible and ACTIVE_SIGNALS_FADING:
-        fading_reversal = tf15.get("fading_reversal") or 0.0
-        fading_ok = (
-            tf15.get("riding_bars_since") is not None
-            and tf15["riding_bars_since"] >= 1
-            and fading_reversal <= -FADING_REVERSAL_MIN
-            and (
-                tf15.get("fading_below_zone")
-                or fading_reversal <= -FADING_PULLBACK_HARD
-            )
-            and not tf15.get("breakout")
-        )
-        if fading_ok and not in_cooldown(symbol, "FADING", last_seen):
-            sf = "scoring_fading"
-            base       = _cfg_score(sf, "BASE_SCORE", 5)
-            below_b    = _cfg_score(sf, "BELOW_ZONE_BONUS", 2)
-            pullback_b = _cfg_score(sf, "PULLBACK_SIGNIFICANT_BONUS", 1)
-            voldead_b  = _cfg_score(sf, "VOL_DEAD_BONUS", 1)
-            score = base
-            reasons = [f"devolviendo {abs(fading_reversal):.2%} desde el maximo post-break"]
-            if tf15.get("fading_below_zone"):
-                score += below_b
-                reasons.append("precio perforo la zona de soporte rota — senal de salida")
-            else:
-                score += pullback_b
-                reasons.append("pullback significativo — monitoreá zona de soporte")
-            if not tf15.get("riding_vol_ok"):
-                score += voldead_b
-                reasons.append("volumen tambien cayo — momentum perdido")
-            candidates.append({
-                "symbol": symbol,
-                "label": "FADING",
-                "history_tf": "FADING",
-                "score": score,
-                "priority": 4,
-                "bucket": "WATCH",
-                "reasons": reasons,
-                "late": False,
-                "timeframe": "15m",
-                "immediate": bool(tf15.get("fading_below_zone")),
-                "price": tf15["price"],
-                "ref_price": tf15.get("post_break_high"),
-                "obv_slope": tf15.get("obv_slope"),
-                "cvd_ratio": tf15.get("cvd_ratio"),
-                "recent_long_ok": tf15.get("recent_long_ok"),
-            })
-
     # ── HOLD ───────────────────────────────────────────────────────────────────
     if _trad_signals_eligible and ACTIVE_SIGNALS_HOLD:
         require_obv = _cfg("hold", "HOLD_REQUIRE_OBV_RISING", default=False)
@@ -2147,6 +2175,20 @@ def main():
     for a in a_saltar:
         print(f"  inmediata saltada ({motivo}): {a['symbol']}")
 
+    # Salidas: todo FADING que llega acá ya pasó el filtro "tras un BEST enviado" de
+    # classify_symbol (sin historial legible no hay last_seen → no se genera ninguno).
+    # No cuentan para el tope de BEST: son pocas y avisan que se cierre algo ya avisado.
+    salidas_enviadas = 0
+    for a in candidates:
+        if a["history_tf"] != "FADING" or not history_ok:
+            continue
+        try:
+            send_immediate(a, counts_history, per_symbol[a["symbol"]])
+            immediate_sent_alerts.append(a)
+            salidas_enviadas += 1
+        except Exception as e:
+            print(f"  error envio salida {a['symbol']}: {e}")
+
     selected = dedupe_and_rank(candidates)
     selected_keys = {(a["symbol"], a["history_tf"]) for a in selected}
     extra_immediates = [a for a in immediate_sent_alerts
@@ -2155,13 +2197,18 @@ def main():
     # top-5. Antes un BEST mandado que quedaba fuera del top-5 (típico RIDING, que la CDF
     # rankea bajo, o desplazado por FADING) no dejaba cooldown y se re-mandaba en la
     # corrida siguiente. extra_immediates no se solapa con selected (filtrado por key).
-    insert_history(selected + extra_immediates)
+    # Marca por cada BEST enviado: habilita su FADING de salida (ver classify_symbol).
+    # Va solo a history, no a outcomes.
+    marcas = [{"symbol": a["symbol"], "history_tf": MARCA_BEST_ENVIADO}
+              for a in immediate_sent_alerts if a.get("bucket") == "BEST"]
+    insert_history(selected + extra_immediates + marcas)
     insert_outcomes(selected + extra_immediates)
 
     riding_count = sum(1 for a in candidates if a["history_tf"] == "RIDING")
     fading_count = sum(1 for a in candidates if a["history_tf"] == "FADING")
     print(f"Total candidatos: {len(candidates)} (RIDING: {riding_count}, FADING: {fading_count})")
-    print(f"Inmediatos enviados: {len(immediate_sent_alerts)} | saltados: {immediate_skipped}")
+    print(f"Inmediatos enviados: {len(immediate_sent_alerts) - salidas_enviadas} | saltados: {immediate_skipped}"
+          f" | salidas FADING: {salidas_enviadas}")
     print(f"Top final: {len(selected)}")
 
 

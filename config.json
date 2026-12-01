@@ -120,7 +120,8 @@
   "fading": {
     "FADING_REVERSAL_MIN": 0.015,
     "FADING_BELOW_ZONE": 0.008,
-    "FADING_PULLBACK_HARD": 0.03
+    "FADING_PULLBACK_HARD": 0.03,
+    "AFTER_BEST_SENT_HOURS": 6
   },
   "persistence": {
     "ENABLED": true,
