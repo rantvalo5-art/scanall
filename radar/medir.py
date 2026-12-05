@@ -165,9 +165,9 @@ def bajar(desde):
     return pd.DataFrame(filas)
 
 
-def camino(args):
-    """Camino real (maximo - minimo) en las H horas POSTERIORES a la corrida."""
-    sym, t_ms, precio = args
+def extremos(args):
+    """Maximo y minimo de las H velas de 1h POSTERIORES a la corrida, o (nan, nan)."""
+    sym, t_ms = args
     d = None
     for _ in range(3):
         try:
@@ -180,10 +180,60 @@ def camino(args):
         except Exception:
             time.sleep(1)
     if not d or len(d) < H:
-        return np.nan
+        return np.nan, np.nan
     hi = max(float(x[2]) for x in d[:H])
     lo = min(float(x[3]) for x in d[:H])
+    return hi, lo
+
+
+def camino(args):
+    """Camino real (maximo - minimo) / precio de UNA fila. Lo importa `medir_prima.py`."""
+    sym, t_ms, precio = args
+    hi, lo = extremos((sym, t_ms))
     return (hi - lo) / precio
+
+
+# CACHE DE EXTREMOS (2026-12-05). La medicion del 2-dic tardo 47m53s contra un timeout de
+# 45 y salio CANCELLED: cada paso (`1`, `1-estricto`, `1b`) volvia a pedir una request de
+# velas por fila de TODA la historia, ~22 min cada uno y creciendo con cada quincena. Las
+# velas de un horizonte ya cumplido no cambian, asi que el maximo y el minimo de
+# (simbolo, run_at) se bajan una vez y se reusan. Se guardan hi/lo crudos y no el camino:
+# el camino se sigue calculando aca contra el `precio` de la fila. Las filas sin dato no
+# se guardan y se vuelven a pedir. NO cambia ningun numero de la medicion.
+def cargar_cache(ruta):
+    if not ruta or not os.path.exists(ruta):
+        return {}
+    C = pd.read_csv(ruta)
+    return {(s, int(t)): (hi, lo) for s, t, hi, lo in C[["symbol", "t_ms", "hi", "lo"]].itertuples(index=False)}
+
+
+def guardar_cache(ruta, cache):
+    if not ruta:
+        return
+    C = pd.DataFrame([(s, t, hi, lo) for (s, t), (hi, lo) in cache.items()],
+                     columns=["symbol", "t_ms", "hi", "lo"])
+    tmp = ruta + ".tmp"
+    C.to_csv(tmp, index=False)
+    os.replace(tmp, ruta)
+
+
+def caminos(D, ruta_cache=None):
+    """Camino real (maximo - minimo) / precio en las H horas posteriores, fila por fila."""
+    cache = cargar_cache(ruta_cache)
+    claves = list(zip(D.symbol, D.t_ms.astype("int64")))
+    faltan = sorted({k for k in claves if k not in cache})
+    print(f"caminos: {len(set(claves)) - len(faltan):,} en cache, {len(faltan):,} a bajar",
+          flush=True)
+    if faltan:
+        with ThreadPoolExecutor(12) as ex:
+            for k, (hi, lo) in zip(faltan, ex.map(extremos, faltan)):
+                if pd.notna(hi) and pd.notna(lo):
+                    cache[k] = (hi, lo)
+        guardar_cache(ruta_cache, cache)
+    hl = [cache.get(k, (np.nan, np.nan)) for k in claves]
+    hi = np.array([x[0] for x in hl], dtype=float)
+    lo = np.array([x[1] for x in hl], dtype=float)
+    return (hi - lo) / D["precio"].to_numpy(dtype=float)
 
 
 def main():
@@ -192,6 +242,8 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--estricto", action="store_true",
                     help="de-solape con >= 4h exactas, la regla anterior a la enmienda")
+    ap.add_argument("--cache", default=os.environ.get("MEDIR_CACHE"),
+                    help="CSV de maximos/minimos ya bajados, para no repetirlos entre corridas")
     a = ap.parse_args()
 
     D = bajar(a.desde)
@@ -226,8 +278,7 @@ def main():
     print(f"corridas: {D.run_at.nunique()} | filas: {len(D):,} | "
           f"{D.run_at.min():%Y-%m-%d} -> {D.run_at.max():%Y-%m-%d}", flush=True)
 
-    with ThreadPoolExecutor(12) as ex:
-        D["camino"] = list(ex.map(camino, zip(D.symbol, D.t_ms, D.precio)))
+    D["camino"] = caminos(D, a.cache)
     if D["camino"].isna().all():
         # que el motivo se lea en el log: sin precios no hay nada que comparar, y eso no
         # es un problema del universo ni del filtro de volumen

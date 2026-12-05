@@ -35,9 +35,12 @@ permissions:
 jobs:
   medir:
     runs-on: ubuntu-latest
-    # la medicion total tardo ~12 min el 2026-11-13 (una request de velas por fila) y la
-    # de 3 semanas suma ~1/4 de eso
-    timeout-minutes: 45
+    # la medicion total tardo ~12 min el 2026-11-13 (una request de velas por fila) y ~22
+    # min el 2026-12-02, cuando los tres pasos del radar bajaban todo de nuevo: 47m53s, y
+    # el job salio CANCELLED contra el tope viejo de 45. Desde el 2026-12-05 comparten
+    # MEDIR_CACHE: solo el paso 1 baja, `1-estricto` y `1b` leen del cache. El paso 1 sigue
+    # creciendo ~7 min por mes de historia: 90 da margen hasta mediados de 2027.
+    timeout-minutes: 90
     defaults:
       run:
         # con `bash -e` a secas, un `| tee` esconde el exit code del script: pipefail lo
@@ -45,6 +48,8 @@ jobs:
         shell: bash
     env:
       SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      # maximos/minimos ya bajados por `medir.py`, compartidos entre los pasos del radar
+      MEDIR_CACHE: /tmp/medir_extremos.csv
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -143,7 +148,7 @@ jobs:
 
           oi_rel_168: $(linea /tmp/oi.txt '^oi_rel_168 lleno')
 
-          Serie previa: 123% -> 111% -> 92% -> 79% (13-nov) -> 79% (15-nov).
+          Serie previa: 123% -> 111% -> 92% -> 79% (13-nov) -> 79% (15-nov) -> 75% (28-nov) -> 74% (2-dic).
           log: $LOG_URL
           FIN
           )"
