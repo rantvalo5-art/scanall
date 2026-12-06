@@ -123,15 +123,23 @@ def aparear(E, F):
 # ───────────────────────────── despues de la guarda ────────────────────────────────────
 
 def precio(sym, t):
-    """Close del minuto que contiene t, Binance spot."""
+    """Close del minuto que contiene t, Binance spot.
+
+    Arreglado el 2026-12-06, ANTES de la guarda y sin ningun pnl calculado (ensayo en seco
+    con precios falsos): pedia `startTime = t - 60 s, limit 2` y devolvia la ULTIMA vela,
+    que para un t a mitad de minuto es la vela SIGUIENTE (12:00:30 -> close de las 12:01,
+    hasta 1,5 min despues de t) y para un t en punto es la propia. Ahora pide la vela que
+    abre en el minuto de t y devuelve esa."""
     ms = int(t.timestamp() * 1000)
+    ms -= ms % 60_000
     for _ in range(3):
         try:
             r = requests.get(f"{SPOT}/api/v3/klines", timeout=20,
                              params={"symbol": sym, "interval": "1m",
-                                     "startTime": ms - 60_000, "limit": 2})
-            if r.status_code == 200 and r.json():
-                return float(r.json()[-1][4])
+                                     "startTime": ms, "limit": 1})
+            d = r.json() if r.status_code == 200 else None
+            if d and int(d[0][0]) == ms:
+                return float(d[0][4])
         except Exception:
             time.sleep(1)
     return np.nan
