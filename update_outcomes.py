@@ -128,6 +128,33 @@ def price_at(klines, target_ms):
     return None
 
 
+REGLA_OBJ_PCT = 1.0     # PREREGISTRO_REGLA_SALIDA.md §2: un solo par, fijado antes del dato.
+REGLA_STOP_PCT = 1.0    # No barrer (§5).
+
+
+def regla_salida(klines, alerted_ms, entrada):
+    """La regla de PREREGISTRO_REGLA_SALIDA.md §2, tal cual: objetivo +1 %, stop -1 %,
+    sobre las velas de 1m que ABREN en (alerted_at, alerted_at + 4h]. La vela de la
+    entrada queda afuera: su high puede ser anterior al alerta. Si en una vela tocan los
+    dos, cuenta como stop. Devuelve (retorno BRUTO en %, 'obj' | 'stop' | '4h'), o None
+    si al camino le faltan velas: con el camino incompleto el valor seria otro numero."""
+    fin_ms = alerted_ms + 4 * 3600 * 1000
+    camino = sorted((k for k in klines if alerted_ms < int(k[0]) <= fin_ms),
+                    key=lambda k: int(k[0]))
+    # 4h de 1m son ~240 velas; se exige que llegue al final y que no falten huecos grandes
+    # (un get_klines_range cortado por error devuelve un prefijo sin avisar)
+    if not camino or int(camino[-1][0]) < fin_ms - 2 * 60000 or len(camino) < 230:
+        return None
+    obj = entrada * (1 + REGLA_OBJ_PCT / 100)
+    stop = entrada * (1 - REGLA_STOP_PCT / 100)
+    for k in camino:
+        if float(k[3]) <= stop:
+            return -REGLA_STOP_PCT, "stop"
+        if float(k[2]) >= obj:
+            return REGLA_OBJ_PCT, "obj"
+    return round((float(camino[-1][4]) / entrada - 1) * 100, 6), "4h"
+
+
 def compute_outcomes(row):
     """Calcula los checkpoints que correspondan según cuánto tiempo pasó desde alerted_at."""
     alerted = datetime.fromisoformat(row["alerted_at"].replace("Z", "+00:00"))
@@ -192,6 +219,16 @@ def compute_outcomes(row):
         update["max_high_24h"] = max(float(k[2]) for k in klines_24h)
         update["min_low_24h"]  = min(float(k[3]) for k in klines_24h)
 
+    # PREREGISTRO_REGLA_SALIDA.md §2-§3: se calcula UNA vez, en la corrida que llena
+    # price_4h (que pasa una sola vez por fila y solo con las 4h cumplidas). Asi no hace
+    # falta leer la columna nueva en fetch_pending_outcomes — si el ALTER todavia no
+    # corrio, ese select romperia el fetch entero — y las filas que ya tenian price_4h no
+    # se rellenan hacia atras (§5).
+    if "price_4h" in update and row.get("entry_price"):
+        regla = regla_salida(klines, alerted_ms, float(row["entry_price"]))
+        if regla is not None:
+            update["regla_ret_4h"], update["regla_fin_4h"] = regla
+
     # Completo cuando: (a) los 4 checkpoints están llenos (combinando lo que ya estaba
     # con lo que esta corrida acaba de calcular), o (b) ya pasaron 24h y nos rendimos.
     # Bug fix: antes solo chequeaba (b), lo que dejaba filas con todos los precios llenos
@@ -214,8 +251,19 @@ def compute_outcomes(row):
 # sigue saliendo verde en Actions. Ese modo de falla silencioso es peor que el bug que
 # esto viene a arreglar, asi que se degrada solo: si el PATCH falla, se reintenta sin
 # estas claves y se avisa UNA vez.
-CAMPOS_OPCIONALES = ("mfe_min_4h", "mae_min_4h")
-_aviso_columnas = [False]
+# Lo mismo para las de PREREGISTRO_REGLA_SALIDA.md §3, pero POR GRUPO: si solo faltan las
+# de la regla, sacar tambien mfe/mae (que ya existen y estan midiendo) perderia dato bueno.
+# Se prueba sacando un grupo por vez, en orden, hasta que el PATCH pase.
+GRUPOS_OPCIONALES = (
+    ("regla_ret_4h", "regla_fin_4h"),   # PREREGISTRO_REGLA_SALIDA.md
+    ("mfe_min_4h", "mae_min_4h"),       # PREREGISTRO_SALIDA.md
+)
+CAMPOS_OPCIONALES = tuple(c for g in GRUPOS_OPCIONALES for c in g)
+SQL_GRUPO = {
+    GRUPOS_OPCIONALES[0]: "add column regla_ret_4h double precision, add column regla_fin_4h text",
+    GRUPOS_OPCIONALES[1]: "add column mfe_min_4h int, add column mae_min_4h int",
+}
+_avisados = set()
 
 
 def patch_outcome(row_id, update):
@@ -230,25 +278,31 @@ def patch_outcome(row_id, update):
         )
         r.raise_for_status()
 
+    payload, sacados = dict(update), []
     try:
-        _patch(update)
+        _patch(payload)
+        return
     except Exception as e:
-        recorte = {k: v for k, v in update.items() if k not in CAMPOS_OPCIONALES}
-        if len(recorte) == len(update):
-            print(f"  patch_outcome id={row_id} error: {e}")
-            return
+        ultimo = e
+    for grupo in GRUPOS_OPCIONALES:
+        if not any(k in payload for k in grupo):
+            continue
+        payload = {k: v for k, v in payload.items() if k not in grupo}
+        sacados.append(grupo)
         try:
-            _patch(recorte)
-        except Exception as e2:
-            print(f"  patch_outcome id={row_id} error: {e2}")
-            return
-        if not _aviso_columnas[0]:
-            _aviso_columnas[0] = True
-            print(f"  OJO: la tabla no acepta {list(CAMPOS_OPCIONALES)} — se guarda el"
-                  f" resto y se sigue.\n"
-                  f"       El reloj de PREREGISTRO_SALIDA.md NO arranca hasta correr:\n"
-                  f"       alter table daytrader_outcomes"
-                  f" add column mfe_min_4h int, add column mae_min_4h int;")
+            _patch(payload)
+            break
+        except Exception as e:
+            ultimo = e
+    else:
+        print(f"  patch_outcome id={row_id} error: {ultimo}")
+        return
+    for grupo in sacados:
+        if grupo not in _avisados:
+            _avisados.add(grupo)
+            print(f"  OJO: la tabla no acepta {list(grupo)} — se guarda el resto y se sigue.\n"
+                  f"       El reloj del preregistro NO arranca hasta correr:\n"
+                  f"       alter table daytrader_outcomes {SQL_GRUPO[grupo]};")
 
 
 def purge_old():
