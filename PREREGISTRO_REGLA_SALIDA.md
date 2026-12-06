@@ -147,6 +147,18 @@ Si la columna arranca la semana del 2026-11-30, la primera semana completa es la
 instrumentación se mergea más tarde, la fecha corre lo mismo: **primer lunes completo +
 12 semanas**, y se escribe acá con el día exacto al arrancar.
 
+> **ARRANCÓ el 2026-12-06** (domingo). PR #74 mergeado a las 22:45Z, `alter table` corrido
+> por el usuario, y la corrida manual del tracker (run 47712342213, 23:0xZ) llenó
+> `regla_fin_4h` en **83 filas, las mismas 83 a las que les llenó `price_4h`**. Contado
+> con `count=exact`, **sin mirar ningún valor** (§5). Esas 83 son alertas de W49 y no
+> cuentan.
+>
+> **Primera semana que cuenta: 2026-W50 (lunes 2026-12-07). FECHA: 2027-03-01**
+> (W50 → W09, 12 semanas completas). No se mira `regla_ret_4h` antes.
+>
+> Ojo operativo: el tracker corre **una vez por día** (cron-job.org, ~03:00 UTC), no cada
+> 15 min. La regla no depende de eso porque se calcula desde las velas de 1m históricas.
+
 ### (C) EL EFECTO — recién después de (P)
 
 Las cuatro tienen que pasar:
