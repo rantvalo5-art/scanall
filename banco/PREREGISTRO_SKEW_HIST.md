@@ -241,4 +241,32 @@ resultado más informativo: *"el radar sabe, pero el mercado de opciones ya lo s
 
 # ────────────────── RESULTADOS (debajo de esta línea) ──────────────────
 
-*(vacío: no se bajó ningún dato)*
+## Corrida única — 2026-12-13, `banco/skew_hist.py` tal como quedó mergeado en #78
+
+**Veredicto: (P), LA PREMISA FALLA. El signo no se miró.**
+
+Antes, el 2026-12-12, corrió `--contar` (sin IV ni precios): 1.427 barras útiles en 98 semanas.
+
+| | |
+|---|---|
+| barras con ranking | 4.091 / 4.091 (mediana 38 pares de los 46) |
+| veces elegida | BTC 1.088 · ETH 880 · SOL 847 |
+| barras con IV | BTC 4.088 · ETH 4.062 · **SOL 2.315** (56,6 %) |
+| **(C)** barras útiles / semanas | 1.427 / 98 |
+| **(C)** sd semanal de d | 0,1883 % |
+| **(C)** MDE | **0,0533 %** ≤ 0,104 % → **pasa**: el dato alcanzaba para medir |
+| **(P)** d\|r\| media semanal | **−0,0093 %** |
+| **(P)** su MDE | 0,0688 % → **no pasa** |
+
+**Lectura (la de §3, sin agregar nada):** en BTC/ETH/SOL, en 2024-11 → 2026-10, que el radar
+eligiera a una de las tres no la hizo moverse más en 4h que las otras dos de la misma barra.
+La diferencia es ~0, con potencia de sobra para ver una del tamaño del costo. **Falla la idea,
+no el dato.** Por §3 no se calculó el exceso contra la implícita, ni (S) ni (O).
+
+**Consecuencias, según §5 y §6:**
+- Se **cierra en histórico la familia "straddle sobre el radar"**. No se busca otra combinación
+  (otras monedas, otro horizonte, otra ventana).
+- Esto **no contradice** que el radar replique sobre los 46 (§4.1). Esa separación viene de los
+  nombres chicos; entre los tres grandes, que se mueven juntos, no aparece.
+- El forward (`PREREGISTRO_SKEW.md`) **no se apaga**: sigue con su regla. Pero su premisa (P) ya
+  tiene un cierre histórico en contra, y su resultado pasa a ser confirmación.
