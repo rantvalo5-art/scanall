@@ -43,3 +43,6 @@ tests.txt
 results/
 CLAUDECONFIGCFG0020.json
 CLAUDEconfig - activande derivatives.json
+
+# --- caches de banco/skew_hist.py ---
+banco/.deribit_cache/
