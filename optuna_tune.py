@@ -18,7 +18,7 @@ import optuna
 from optuna.samplers import TPESampler
 
 # Funciones importadas de tu sweep.py (ajustá las rutas si es necesario)
-from sweep import run_window, compute_stats, score_stats, generate_configs
+from sweep import run_window, score_stats, market_path, DEFAULT_WEIGHTS
 
 
 def objective(trial, base_cfg, windows, weeks, max_pairs, scan_interval, weights, results_dir):
@@ -98,19 +98,14 @@ def objective(trial, base_cfg, windows, weeks, max_pairs, scan_interval, weights
             variant_workers=1,
             results_dir=str(Path(results_dir) / "results")
         )
-        if not ok or not out_json.exists():
+        if not ok or not market_path(out_json).exists():
             # Si falla, asignamos score 0 para que Optuna evite esta región
             scores.append(0.0)
             continue
 
-        # Extraer alertas del único config
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-        alerts = list(data.values())[0] if data else []
-        stats = compute_stats(alerts, weeks * 7)
-        if stats is None:
-            scores.append(0.0)
-        else:
-            scores.append(score_stats(stats, weights))
+        # Medición contra el mercado del único config
+        data = json.loads(market_path(out_json).read_text(encoding="utf-8"))
+        scores.append(score_stats(data[tmp_cfg_path.stem]["best"], weights))
 
     mean_score = sum(scores) / len(scores) if scores else 0.0
     return mean_score
@@ -129,15 +124,7 @@ def main():
 
     windows = [w.strip() for w in args.windows.split(",")]
     base_cfg = json.loads(Path(args.best_config).read_text(encoding="utf-8"))
-    weights = {
-        "catch": 0.25,
-        "quality": 0.45,
-        "volume": 0.15,
-        "rr": 0.15,
-        "volume_overflow_penalty": 0.20,
-        "volume_overflow_threshold": 12,
-        "inversion_penalty": 0.50
-    }
+    weights = DEFAULT_WEIGHTS
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
