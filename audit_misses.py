@@ -35,6 +35,9 @@ from backtest import (
     _build_analyze_params,
     find_idx_at_or_before,
     classify,
+    MOVER_THRESHOLDS,
+    PRE_PUMP_WINDOW,
+    find_pump_starts,
 )
 
 CONFIG_PATH   = Path(__file__).parent / "config.json"
@@ -42,18 +45,6 @@ AUDIT_CACHE   = Path(__file__).parent / ".audit_cache"
 AUDIT_RESULTS = Path(__file__).parent / ".audit_results"
 AUDIT_CACHE.mkdir(exist_ok=True)
 AUDIT_RESULTS.mkdir(exist_ok=True)
-
-# Umbrales de "mover" acordados: (etiqueta, umbral_ganancia, ventana_barras_15m)
-MOVER_THRESHOLDS = [
-    ("5pct_4h",   0.05,  16),   # ≥5%  en 4h  (16 × 15m)
-    ("10pct_24h", 0.10,  96),   # ≥10% en 24h (96 × 15m)
-    ("15pct_24h", 0.15,  96),   # ≥15% en 24h
-]
-
-# Ventana de verificación: cuántas barras 15m ANTES del pump revisamos
-# [-PRE_PUMP_WINDOW .. 0]: si alguna da alerta, el screener "pescó" el move
-PRE_PUMP_WINDOW = 4
-
 
 # ── Clasificación con diagnóstico ─────────────────────────────────────────────
 
@@ -202,43 +193,6 @@ def classify_explain(symbol, tf_data, cfg):
     if _atr_blocks_audit:
         return None, "pre_atr"
     return None, _get_signal_fail_reason(tf5, tf15, cfg)
-
-
-# ── Detección de pump-starts ──────────────────────────────────────────────────
-
-def find_pump_starts(df_15m, threshold, window_bars, start_ms, end_ms):
-    """Devuelve lista de (bar_idx, gain_pct) donde empieza un pump >= threshold.
-    Deduplicado: tras un pump_start, no cuenta otro dentro de window_bars barras."""
-    close = df_15m["close"].values.astype(float)
-    high  = df_15m["high"].values.astype(float)
-    cts   = df_15m["close_time"].values.astype(np.int64)
-    n = len(close)
-
-    # forward max vectorizado: fwd_max[t] = max(high[t+1 .. t+window_bars])
-    # Invirtiendo la serie y aplicando rolling max de window_bars con min_periods completo
-    h_s = pd.Series(high)
-    fwd_max = (h_s[::-1]
-               .rolling(window=window_bars, min_periods=window_bars)
-               .max()[::-1]
-               .shift(-1)
-               .values)
-
-    with np.errstate(invalid="ignore", divide="ignore"):
-        gain = np.where(close > 0, fwd_max / close - 1, np.nan)
-
-    starts = []
-    last_t = -(window_bars + 1)
-    for t in range(n):
-        ts = int(cts[t])
-        if ts < start_ms or ts > end_ms:
-            continue
-        if np.isnan(gain[t]):
-            continue
-        if gain[t] >= threshold and (t - last_t) > window_bars:
-            if t + window_bars < n:
-                starts.append((t, float(gain[t]) * 100))
-                last_t = t
-    return starts
 
 
 # ── Análisis de un bar en los 3 TFs ──────────────────────────────────────────

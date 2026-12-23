@@ -2657,6 +2657,223 @@ def simulate(cfg, klines, start_dt, end_dt, snapshot_pairs=None,
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# MÉTRICA CONTRA EL MERCADO
+# ════════════════════════════════════════════════════════════════════════════
+# El "CATCH RATE" viejo rankeaba las PROPIAS alertas y contaba cuántas del top 30 eran BEST:
+# una suba que el screener no vio no aparecía en ningún lado, así que subir umbrales podía
+# "mejorar" la métrica. Acá el denominador son las subas de todo el universo.
+
+# Umbrales de "mover" acordados: (etiqueta, umbral_ganancia, ventana_barras_15m)
+MOVER_THRESHOLDS = [
+    ("5pct_4h",   0.05,  16),   # ≥5%  en 4h  (16 × 15m)
+    ("10pct_24h", 0.10,  96),   # ≥10% en 24h (96 × 15m)
+    ("15pct_24h", 0.15,  96),   # ≥15% en 24h
+]
+
+# Ventana de verificación: cuántas barras 15m ANTES del pump revisamos
+# [-PRE_PUMP_WINDOW .. 0]: si alguna da alerta, el screener "pescó" el move
+PRE_PUMP_WINDOW = 4
+
+MKT_UP_PCT  = 0.03   # objetivo para la precisión: el par recorre ±3% en 4h
+MKT_BARS_4H = 16     # 4h en velas de 15m
+_MS_15M     = 15 * 60 * 1000
+
+
+def find_pump_starts(df_15m, threshold, window_bars, start_ms, end_ms):
+    """Devuelve lista de (bar_idx, gain_pct) donde empieza un pump >= threshold.
+    Deduplicado: tras un pump_start, no cuenta otro dentro de window_bars barras."""
+    close = df_15m["close"].values.astype(float)
+    high  = df_15m["high"].values.astype(float)
+    cts   = df_15m["close_time"].values.astype(np.int64)
+    n = len(close)
+
+    # forward max vectorizado: fwd_max[t] = max(high[t+1 .. t+window_bars])
+    # Invirtiendo la serie y aplicando rolling max de window_bars con min_periods completo
+    h_s = pd.Series(high)
+    fwd_max = (h_s[::-1]
+               .rolling(window=window_bars, min_periods=window_bars)
+               .max()[::-1]
+               .shift(-1)
+               .values)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        gain = np.where(close > 0, fwd_max / close - 1, np.nan)
+
+    starts = []
+    last_t = -(window_bars + 1)
+    for t in range(n):
+        ts = int(cts[t])
+        if ts < start_ms or ts > end_ms:
+            continue
+        if np.isnan(gain[t]):
+            continue
+        if gain[t] >= threshold and (t - last_t) > window_bars:
+            if t + window_bars < n:
+                starts.append((t, float(gain[t]) * 100))
+                last_t = t
+    return starts
+
+
+def build_market(klines, start_dt, end_dt, min_quote_vol):
+    """Matrices (par × vela de 15m) del universo entero en [start, end]: recorrido a 4h,
+    ATR 1h vigente y pertenencia al universo (volumen 24h MÓVIL, como lo ve el screener).
+    Más la lista de subas ≥5% en 4h, sin solape: (fila, ts_inicio, ts_en_que_toca_+5%)."""
+    label, thr, win = MOVER_THRESHOLDS[0]
+    start_ms, end_ms = int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+    grid = np.arange(-(-start_ms // _MS_15M), end_ms // _MS_15M + 1) * _MS_15M
+    syms = sorted(s for s in klines if all(t in klines[s] for t in ("5m", "15m", "1h")))
+    shape = (len(syms), len(grid))
+    up, dn, atr = (np.full(shape, np.nan) for _ in range(3))
+    univ = np.zeros(shape, dtype=bool)
+    events, m5 = [], {}
+    for i, s in enumerate(syms):
+        d15, d1h, d5 = klines[s]["15m"], klines[s]["1h"], klines[s]["5m"]
+        m5[i] = (d5["open_time"].to_numpy(np.int64), d5["high"].to_numpy(float),
+                 d5["low"].to_numpy(float))
+        if len(d15) <= win or len(d1h) < 20:
+            continue
+        c = d15["close"].to_numpy(float)
+        h_s, l_s = d15["high"].astype(float), d15["low"].astype(float)
+        ct = d15["close_time"].to_numpy(np.int64) + 1      # cierre exacto (…:00.000)
+        # máximo/mínimo de las 16 velas SIGUIENTES a cada cierre
+        fmax = h_s[::-1].rolling(win).max()[::-1].shift(-1).to_numpy()
+        fmin = l_s[::-1].rolling(win).min()[::-1].shift(-1).to_numpy()
+        qv = d15["quote_vol"].astype(float).rolling(96).sum().to_numpy()
+        a = ta.volatility.AverageTrueRange(
+            d1h["high"], d1h["low"], d1h["close"], window=14).average_true_range()
+        a_pct = (a / d1h["close"] * 100).to_numpy()
+        ct1h = d1h["close_time"].to_numpy(np.int64) + 1
+
+        pos = np.searchsorted(ct, grid)
+        ok = pos < len(ct)
+        ok[ok] = ct[pos[ok]] == grid[ok]
+        p = pos[ok]
+        up[i, ok] = fmax[p] / c[p] - 1
+        dn[i, ok] = fmin[p] / c[p] - 1
+        univ[i, ok] = qv[p] > min_quote_vol
+        k = np.searchsorted(ct1h, grid, side="right") - 1
+        con1h = k >= 14
+        atr[i, con1h] = a_pct[k[con1h]]
+
+        high = h_s.to_numpy()
+        for t, _ in find_pump_starts(d15, thr, win, start_ms, end_ms):
+            if not qv[t] > min_quote_vol:
+                continue
+            toca = t + 1 + int(np.argmax(high[t + 1:t + 1 + win] >= c[t] * (1 + thr)))
+            events.append((i, int(ct[t]), int(ct[toca - 1])))   # cierre previo al toque
+    univ &= np.isfinite(up)
+    return {"grid": grid, "syms": syms, "row": {s: i for i, s in enumerate(syms)},
+            "up": up, "dn": dn, "atr": atr, "univ": univ, "events": events, "m5": m5}
+
+
+def emit_by_threshold(score, mask, thr, cooldown_bars=MKT_BARS_4H):
+    """Avisos EMITIDOS por la regla `score >= thr` con cooldown por par: [(fila, col)]."""
+    fired = mask & (score >= thr)
+    out = []
+    for i in np.flatnonzero(fired.any(axis=1)):
+        prox = -1
+        for t in np.flatnonzero(fired[i]):
+            if t >= prox:
+                out.append((i, t))
+                prox = t + cooldown_bars
+    return out
+
+
+def threshold_for_count(score, mask, target, cooldown_bars=MKT_BARS_4H):
+    """Umbral que emite lo más cerca posible de `target` avisos, sin pasarse."""
+    vals = np.unique(score[mask & np.isfinite(score)])
+    if target <= 0 or len(vals) == 0:
+        return np.inf
+    lo, hi = 0, len(vals) - 1        # vals[hi] emite pocos; vals[lo], muchos
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(emit_by_threshold(score, mask, vals[mid], cooldown_bars)) <= target:
+            hi = mid
+        else:
+            lo = mid + 1
+    return float(vals[lo])
+
+
+def market_stats(mkt, avisos, period_days):
+    """Precisión y cobertura de una lista de avisos [(fila, ts_ms, precio)] contra el mercado.
+    Con precio, el recorrido se mide desde ESE precio y desde la primera vela de 5m que abre
+    después del aviso: medir desde el último cierre de 15m le regalaba a EXPLOSION la suba
+    que ya había hecho. Con precio None (el control) el aviso cae justo en el cierre."""
+    grid, up, dn, univ = mkt["grid"], mkt["up"], mkt["dn"], mkt["univ"]
+    res = {"n": len(avisos), "per_day": len(avisos) / period_days if period_days else 0,
+           "syms": len({a[0] for a in avisos}), "events": len(mkt["events"]),
+           "p_up": np.nan, "p_dn": np.nan, "base_up": np.nan, "base_dn": np.nan, "caught": 0}
+    b_up = np.where(univ, up >= MKT_UP_PCT, np.nan)
+    b_dn = np.where(univ, dn <= -MKT_UP_PCT, np.nan)
+    filas = []
+    for i, ts, precio in avisos:
+        g = int(np.searchsorted(grid, ts, side="right") - 1)
+        if g < 0 or not np.isfinite(up[i, g]) or not univ[:, g].any():
+            continue
+        u, d = up[i, g], dn[i, g]
+        if precio:
+            ot, hi, lo = mkt["m5"][i]
+            k = int(np.searchsorted(ot, ts))
+            if k + 3 * MKT_BARS_4H > len(ot):
+                continue
+            u = hi[k:k + 3 * MKT_BARS_4H].max() / precio - 1
+            d = lo[k:k + 3 * MKT_BARS_4H].min() / precio - 1
+        filas.append((u >= MKT_UP_PCT, d <= -MKT_UP_PCT,
+                      np.nanmean(b_up[:, g]), np.nanmean(b_dn[:, g])))
+    if filas:
+        res["p_up"], res["p_dn"], res["base_up"], res["base_dn"] = np.mean(filas, axis=0)
+    por_par = {}
+    for i, ts, _ in avisos:
+        por_par.setdefault(i, []).append(ts)
+    previo = PRE_PUMP_WINDOW * _MS_15M
+    res["caught"] = sum(any(t0 - previo <= ts <= t1 for ts in por_par.get(i, ()))
+                        for i, t0, t1 in mkt["events"])
+    return res
+
+
+def market_report(mkt, runs, period_days):
+    """Tabla por run: lo que se ENVÍA (BEST), todo lo detectado, y el control de ATR 1h con
+    la misma cantidad de avisos. Si un run no le gana al control, sus patrones no aportan
+    nada sobre 'elegir los más volátiles'."""
+    def a_avisos(alerts):
+        out = []
+        for a in alerts:
+            i = mkt["row"].get(a["symbol"])
+            if i is not None:
+                ts = datetime.fromisoformat(str(a["alerted_at"]))
+                out.append((i, int(ts.timestamp() * 1000), a.get("entry_price")))
+        return out
+
+    def linea(nombre, avisos):
+        s = market_stats(mkt, avisos, period_days)
+        cob = s["caught"] * 100 / s["events"] if s["events"] else 0
+        print(f"  {nombre:<34}{s['n']:>6}{s['per_day']:>8.1f}{s['syms']:>7}"
+              f"{s['p_up'] * 100:>8.0f}%{s['base_up'] * 100:>7.0f}%"
+              f"{s['p_dn'] * 100:>8.0f}%{s['base_dn'] * 100:>7.0f}%"
+              f"{s['caught']:>7}/{s['events']} ({cob:.1f}%)")
+        return s
+
+    print(f"\n  ★ CONTRA EL MERCADO ({len(mkt['syms'])} pares, "
+          f"{len(mkt['events'])} subas ≥5% en 4h en el período)")
+    print(f"  {'':<34}{'avisos':>6}{'x día':>8}{'pares':>7}{'P(+3%)':>9}{'base':>8}"
+          f"{'P(-3%)':>9}{'base':>8}   cobertura")
+    out = {}
+    for nombre, alerts in runs:
+        for sub, items in (("BEST", [a for a in alerts if a["bucket"] == "BEST"]),
+                           ("todas", alerts)):
+            av = a_avisos(items)
+            out[(nombre, sub)] = linea(f"{Path(str(nombre)).stem[:24]} {sub}", av)
+            if av:
+                thr = threshold_for_count(mkt["atr"], mkt["univ"], len(av))
+                ctl = [(i, int(mkt["grid"][t]), None)
+                       for i, t in emit_by_threshold(mkt["atr"], mkt["univ"], thr)]
+                out[(nombre, sub, "atr")] = linea("  control ATR 1h", ctl)
+    print("  P(±3%) = el par recorre 3% en 4h. base = lo mismo para un par cualquiera del "
+          "universo en ese momento.")
+    return out
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # ANÁLISIS Y RESUMEN
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -2666,7 +2883,7 @@ def pct_move(end, start):
     return (end / start - 1) * 100
 
 
-def summarize(alerts, label="resultados"):
+def summarize(alerts, label="resultados", market=None, period_days=7):
     print()
     print("═" * 70)
     print(f" {label.upper()}")
@@ -2746,7 +2963,7 @@ def summarize(alerts, label="resultados"):
 
     ranked = [(pct_move(a["max_high_24h"], a["entry_price"]) or -999, a) for a in alerts]
     ranked.sort(key=lambda x: x[0], reverse=True)
-    print("\nTOP 30 movers detectados:")
+    print("\nTOP 30 de las propias alertas por max 24h (NO mide lo que se perdió):")
     print(f"  {'#':>3} {'Symbol':<14} {'Type':<10} {'Score':>5} {'Bucket':<7} {'max24h':>8} "
           f"{'cvd':>7} {'obv':>7} {'long_ok':>7}")
     for i, (move, a) in enumerate(ranked[:30], start=1):
@@ -2769,7 +2986,7 @@ def summarize(alerts, label="resultados"):
         print(f"  {st:<10} (n={total:>3})  {score_str}")
 
     # Análisis de los top 30: cuántos son BEST/STRONG/WATCH y por signal_type
-    print("\nTop 30 movers — desglose:")
+    print("\nEse top 30 — desglose:")
     top30 = [a for _, a in ranked[:30]]
     bucket_counts = {"BEST": 0, "STRONG": 0, "WATCH": 0}
     type_counts = defaultdict(int)
@@ -2782,9 +2999,11 @@ def summarize(alerts, label="resultados"):
     print(f"  Score promedio top 30: {avg_score_top30:.1f}")
     avg_move_top30 = sum(m for m, _ in ranked[:30]) / 30 if ranked else 0
     print(f"  Move promedio top 30: +{avg_move_top30:.2f}%")
+    if market is not None:
+        market_report(market, [(label, alerts)], period_days)
 
 
-def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
+def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7, market=None):
     print()
     print("═" * 70)
     print(f" COMPARACIÓN: {label_a}  vs  {label_b}  ({period_days} días)")
@@ -2796,7 +3015,6 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
                     "best_n": 0, "strong_n": 0, "breakout_n": 0,
                     "best_max": 0, "strong_max": 0, "explosivos_n": 0,
                     "best_per_day": 0, "best_win_5pct": 0, "best_win_10pct": 0,
-                    "top30_in_best": 0, "top30_in_best_strong": 0,
                     "best_dd": 0, "best_rr": 0}
         moves = [pct_move(a["max_high_24h"], a["entry_price"]) for a in alerts]
         moves = [m for m in moves if m is not None]
@@ -2812,14 +3030,6 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
         strong_moves = [pct_move(a["max_high_24h"], a["entry_price"]) for a in strong]
         strong_moves = [m for m in strong_moves if m is not None]
         explosivos = [m for m in moves if m >= 20]
-
-        # Top 30 movers — cuántos están en BEST y BEST+STRONG
-        ranked = sorted(alerts,
-                        key=lambda a: pct_move(a["max_high_24h"], a["entry_price"]) or -999,
-                        reverse=True)
-        top30 = ranked[:30]
-        top30_best = sum(1 for a in top30 if a["bucket"] == "BEST")
-        top30_best_strong = sum(1 for a in top30 if a["bucket"] in ("BEST", "STRONG"))
 
         # Win rate específico de BEST
         best_win_5 = sum(1 for m in best_moves if m >= 5) * 100 / len(best_moves) if best_moves else 0
@@ -2845,8 +3055,6 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
             "best_per_day": (len(best) / period_days) if period_days > 0 else 0,
             "best_win_5pct": best_win_5,
             "best_win_10pct": best_win_10,
-            "top30_in_best": top30_best,
-            "top30_in_best_strong": top30_best_strong,
             "best_dd": best_avg_dd,
             "best_rr": best_rr,
         }
@@ -2862,10 +3070,6 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
     print(f"  {'STRONG count':<32} {s_a['strong_n']:>15} {s_b['strong_n']:>15}")
     print(f"  {'Explosivos totales (>20%)':<32} {s_a['explosivos_n']:>15} {s_b['explosivos_n']:>15}")
     print(f"  {'-'*32} {'-'*15} {'-'*15}")
-    print(f"  ★ CATCH RATE (lo más importante):")
-    print(f"  {'Top 30 movers en BEST':<32} {s_a['top30_in_best']:>14}/30 {s_b['top30_in_best']:>14}/30")
-    print(f"  {'Top 30 movers en BEST+STRONG':<32} {s_a['top30_in_best_strong']:>14}/30 {s_b['top30_in_best_strong']:>14}/30")
-    print(f"  {'-'*32} {'-'*15} {'-'*15}")
     print(f"  ★ CALIDAD del bucket BEST:")
     print(f"  {'Avg max 24h BEST':<32} {s_a['best_max']:>+14.2f}% {s_b['best_max']:>+14.2f}%")
     print(f"  {'Avg drawdown BEST':<32} {s_a['best_dd']:>+14.2f}% {s_b['best_dd']:>+14.2f}%")
@@ -2879,6 +3083,8 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
     print(f"  {'Avg drawdown global':<32} {s_a['avg_drawdown']:>+14.2f}% {s_b['avg_drawdown']:>+14.2f}%")
     print(f"  {'Win >2% global':<32} {s_a['win_2pct']:>14.0f}%  {s_b['win_2pct']:>14.0f}%")
     print(f"  {'Win >5% global':<32} {s_a['win_5pct']:>14.0f}%  {s_b['win_5pct']:>14.0f}%")
+    if market is not None:
+        market_report(market, [(label_a, alerts_a), (label_b, alerts_b)], period_days)
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2888,7 +3094,7 @@ def compare_runs(alerts_a, label_a, alerts_b, label_b, period_days=7):
 def run_backtest(cfg, weeks, klines, start_dt, end_dt, snapshot_pairs=None,
                  label="run", scan_interval_min=SCAN_INTERVAL_MIN, derivatives=None,
                  prepared_cache=None, analyze_cache=None, outcomes_cache=None,
-                 audit_mode=False):
+                 audit_mode=False, market=None):
     print(f"\n  >>> Corriendo backtest: {label}")
     key = _indicator_key(cfg)
     if prepared_cache is not None and key in prepared_cache:
@@ -2912,7 +3118,7 @@ def run_backtest(cfg, weeks, klines, start_dt, end_dt, snapshot_pairs=None,
                       scan_interval_min=scan_interval_min, derivatives=derivatives,
                       prepared=prepared, analyze_cache=analyze_cache,
                       outcomes_cache=outcomes_cache, audit_mode=audit_mode)
-    summarize(alerts, label=label)
+    summarize(alerts, label=label, market=market, period_days=weeks * 7)
     return alerts
 
 
@@ -3038,6 +3244,7 @@ def main():
         derivatives = download_all_derivatives(deriv_symbols, start_dt, end_dt)
 
     print(f"\n[3/4] Ejecutando simulación...")
+    market = build_market(klines, start_dt, end_dt, min_vol)
     all_results = {}
     prepared_cache = {}  # compartido entre cfgs con mismos parámetros de indicadores
     analyze_cache  = {}  # compartido entre cfgs con mismo _analyze_key (variant-independent)
@@ -3088,7 +3295,7 @@ def main():
                   f"prep={prep_st} ana={ana_st}")
             all_results[cfg_stem] = alerts_v
             compare_runs(alerts_base, Path(base_path).stem, alerts_v, cfg_stem,
-                         period_days=period_days)
+                         period_days=period_days, market=market)
             if results_dir:
                 result_file = results_dir / f"{result_prefix}__{cfg_stem}.json"
                 tmp_file    = result_file.with_suffix(".tmp")
@@ -3114,7 +3321,7 @@ def main():
                                   analyze_cache=analyze_cache, outcomes_cache=outcomes_cache,
                                   audit_mode=_audit)
         compare_runs(alerts_old, args.compare[0], alerts_new, args.compare[1],
-                     period_days=period_days)
+                     period_days=period_days, market=market)
         all_results = {"old": alerts_old, "new": alerts_new}
 
     elif args.ablation:
@@ -3145,7 +3352,7 @@ def main():
             for name, alerts in all_results.items():
                 if name != "full (todo activo)":
                     compare_runs(all_results["full (todo activo)"], "full", alerts, name,
-                                 period_days=period_days)
+                                 period_days=period_days, market=market)
     else:
         # Config única: no hay reuse entre variantes, así que pasamos caches en None para
         # habilitar el camino fusionado paralelo (extract+classify por símbolo en todos los cores).
@@ -3154,7 +3361,7 @@ def main():
                               scan_interval_min=args.scan_interval_min,
                               derivatives=derivatives, prepared_cache=prepared_cache,
                               analyze_cache=None, outcomes_cache=None,
-                              audit_mode=_audit)
+                              audit_mode=_audit, market=market)
         all_results = {"main": alerts}
 
     if args.out:
