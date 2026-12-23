@@ -2831,19 +2831,35 @@ def market_stats(mkt, avisos, period_days):
     return res
 
 
+def alerts_to_market(mkt, alerts):
+    """Alertas del backtest → avisos [(fila, ts_ms, precio)] para market_stats()."""
+    out = []
+    for a in alerts:
+        i = mkt["row"].get(a["symbol"])
+        if i is not None:
+            ts = datetime.fromisoformat(str(a["alerted_at"]))
+            out.append((i, int(ts.timestamp() * 1000), a.get("entry_price")))
+    return out
+
+
+def atr_control(mkt, n):
+    """Control: los `n` avisos que daría 'elegir los de mayor ATR 1h'."""
+    thr = threshold_for_count(mkt["atr"], mkt["univ"], n)
+    return [(i, int(mkt["grid"][t]), None)
+            for i, t in emit_by_threshold(mkt["atr"], mkt["univ"], thr)]
+
+
+def market_summary(mkt, alerts, period_days):
+    """Lo que se ENVÍA (BEST) y su control de ATR, contra el mercado. Lo consume sweep.py."""
+    av = alerts_to_market(mkt, [a for a in alerts if a["bucket"] == "BEST"])
+    return {"best": market_stats(mkt, av, period_days),
+            "atr": market_stats(mkt, atr_control(mkt, len(av)), period_days)}
+
+
 def market_report(mkt, runs, period_days):
     """Tabla por run: lo que se ENVÍA (BEST), todo lo detectado, y el control de ATR 1h con
     la misma cantidad de avisos. Si un run no le gana al control, sus patrones no aportan
     nada sobre 'elegir los más volátiles'."""
-    def a_avisos(alerts):
-        out = []
-        for a in alerts:
-            i = mkt["row"].get(a["symbol"])
-            if i is not None:
-                ts = datetime.fromisoformat(str(a["alerted_at"]))
-                out.append((i, int(ts.timestamp() * 1000), a.get("entry_price")))
-        return out
-
     def linea(nombre, avisos):
         s = market_stats(mkt, avisos, period_days)
         cob = s["caught"] * 100 / s["events"] if s["events"] else 0
@@ -2861,13 +2877,10 @@ def market_report(mkt, runs, period_days):
     for nombre, alerts in runs:
         for sub, items in (("BEST", [a for a in alerts if a["bucket"] == "BEST"]),
                            ("todas", alerts)):
-            av = a_avisos(items)
+            av = alerts_to_market(mkt, items)
             out[(nombre, sub)] = linea(f"{Path(str(nombre)).stem[:24]} {sub}", av)
             if av:
-                thr = threshold_for_count(mkt["atr"], mkt["univ"], len(av))
-                ctl = [(i, int(mkt["grid"][t]), None)
-                       for i, t in emit_by_threshold(mkt["atr"], mkt["univ"], thr)]
-                out[(nombre, sub, "atr")] = linea("  control ATR 1h", ctl)
+                out[(nombre, sub, "atr")] = linea("  control ATR 1h", atr_control(mkt, len(av)))
     print("  P(±3%) = el par recorre 3% en 4h. base = lo mismo para un par cualquiera del "
           "universo en ese momento.")
     return out
@@ -3371,6 +3384,12 @@ def main():
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(all_results, f, indent=2, default=str)
             print(f"  Guardado: {out_path.absolute()}")
+            if args.variants:
+                # Al lado del JSON de alertas: la medición contra el mercado que usa sweep.py
+                mkt_path = out_path.with_name(out_path.stem + "_market.json")
+                mkt_path.write_text(json.dumps(
+                    {k: market_summary(market, v, period_days) for k, v in all_results.items()},
+                    indent=2, default=float), encoding="utf-8")
         except OSError as e:
             print(f"  ⚠ No se pudo guardar JSON: {e}")
             print(f"  (la comparativa por consola ya está completa, no perdiste datos)")
