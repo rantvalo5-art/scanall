@@ -21,6 +21,11 @@
     "MAX_IMMEDIATE_PER_RUN": 5,
     "BURST_THRESHOLD": 10
   },
+  "anuncios": {
+    "ENABLED": true,
+    "MAX_AGE_MIN": 120,
+    "MAX_AGE_SIN_HISTORIAL_MIN": 5
+  },
   "cooldowns_minutes": {
     "PREBREAK": 20,
     "BREAKOUT": 15,

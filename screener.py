@@ -6,6 +6,7 @@ Screener simplificado con prioridad real:
 - FADING: precio devolviendo después de un breakout — aviso de SALIDA, solo si antes se
   mandó un BEST de ese par (una vez por BEST)
 - HOLD: 15m rompe y sostiene la zonas
+- ANUNCIOS: Binance anuncia un deslistado o pone una moneda en Monitoring Tag (no usa velas)
 
 Configuración en config.json (raíz del repo). Si falta o está roto, el script aborta.
 """
@@ -97,6 +98,14 @@ MAX_IMMEDIATE_PER_RUN = _cfg("anti_spam", "MAX_IMMEDIATE_PER_RUN")
 BURST_THRESHOLD       = _cfg("anti_spam", "BURST_THRESHOLD")
 
 COOLDOWN_BY_STATE = CONFIG.get("cooldowns_minutes", {})
+
+ANUNCIOS_ENABLED     = _cfg("anuncios", "ENABLED", default=False)
+# Edad máxima del anuncio para avisarlo. Tiene que ser < HISTORY_HOURS: la marca de "ya
+# avisado" se lee de daytrader_history.
+ANUNCIOS_MAX_AGE_MIN = _cfg("anuncios", "MAX_AGE_MIN", default=120)
+# Si Supabase no responde no hay marca: se avisa solo lo recién salido. Con un run cada
+# ~2 min repite 2 o 3 veces como mucho, en vez de perder el aviso o repetirlo por horas.
+ANUNCIOS_MAX_AGE_SIN_HISTORIAL_MIN = _cfg("anuncios", "MAX_AGE_SIN_HISTORIAL_MIN", default=5)
 
 ACTIVE_SIGNALS_PREBREAK  = _cfg("active_signals", "PREBREAK")
 ACTIVE_SIGNALS_BREAKOUT  = _cfg("active_signals", "BREAKOUT")
@@ -275,15 +284,18 @@ def fetch_history():
 
 
 def insert_history(alert_rows):
+    """Devuelve True si las filas quedaron grabadas (aunque falle la purga de viejas)."""
+    guardado = False
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     since = (now - timedelta(hours=HISTORY_HOURS)).isoformat()
     rows = [{"symbol": row["symbol"], "timeframe": row["history_tf"], "alerted_at": now_iso} for row in alert_rows]
     if not rows:
-        return
+        return guardado
     try:
         r = requests.post(f"{SUPABASE_URL}/rest/v1/daytrader_history", headers=_sb_headers(), json=rows, timeout=10)
         r.raise_for_status()
+        guardado = True
         r2 = SESSION.delete(
             f"{SUPABASE_URL}/rest/v1/daytrader_history",
             headers=_sb_headers(),
@@ -293,6 +305,7 @@ def insert_history(alert_rows):
         r2.raise_for_status()
     except Exception as e:
         print(f"Supabase insert_history error: {e}")
+    return guardado
 
 
 def insert_pairs_snapshot(pairs):
@@ -2049,6 +2062,113 @@ def send_immediate(alert, counts_history, tf_map):
     send_telegram(text)
 
 
+# ── Anuncios de Binance (deslistado / Monitoring Tag) ─────────────────────────
+ANUNCIOS_URL = "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
+ANUNCIOS_CATALOGOS = (161, 49)   # 161 = Delisting; 49 = Latest News (ahí sale el Monitoring Tag)
+ANUNCIOS_TEXTO = {
+    "DELIST": ("🛑 BINANCE VA A DESLISTAR",
+               "En 2026, a los 15 min del anuncio todavía faltaba caer: 85% bajó más en 4h, mediana -9%."),
+    "MONITOREO": ("⚠️ BINANCE PUSO EN MONITOREO (riesgo de deslistado)",
+                  "En 2026, a los 15 min del anuncio todavía faltaba caer: 76% bajó más en 4h, mediana -2,5%."),
+}
+
+
+def parse_anuncio(titulo):
+    """Título → ("DELIST" | "MONITOREO", [monedas]) o None. Deja afuera margen, futuros, Alpha,
+    pares sueltos, y las monedas a las que el mismo título les SACA una etiqueta."""
+    m = re.search(r"Binance(?: .* and)? Will Delist (.+?) on \d{4}-\d\d-\d\d", titulo)
+    tipo = "DELIST"
+    if not m:
+        m = re.search(r"Monitoring Tag to (?:Include )?(.+?)(?:,? and Remove |, Remove | on \d{4}-|$)", titulo)
+        tipo = "MONITOREO"
+    if not m:
+        return None
+    monedas = [x.strip() for x in re.split(r",|&| and ", m[1])]
+    monedas = [x for x in monedas if re.fullmatch(r"[A-Z0-9]{1,15}", x)]
+    return (tipo, monedas) if monedas else None
+
+
+def fetch_anuncios():
+    """Anuncios de las primeras páginas, sin repetir: [{tipo, monedas, publicado_ms, code}]."""
+    out = {}
+    for cat in ANUNCIOS_CATALOGOS:
+        try:
+            r = SESSION.get(ANUNCIOS_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=5,
+                            params={"type": 1, "pageNo": 1, "pageSize": 20, "catalogId": cat})
+            r.raise_for_status()
+            articulos = [a for c in r.json()["data"]["catalogs"] for a in c["articles"]]
+        except Exception as e:
+            print(f"  ⚠ anuncios: no se pudo leer el catálogo {cat}: {e}")
+            continue
+        for a in articulos:
+            p = parse_anuncio(a["title"])
+            if p:
+                out[a["id"]] = {"tipo": p[0], "monedas": p[1],
+                                "publicado_ms": a["releaseDate"], "code": a["code"]}
+    return list(out.values())
+
+
+def _precio_desde(symbol, publicado_ms):
+    """(existe_el_par, precio_actual, % desde el último cierre previo al anuncio)."""
+    try:
+        r = SESSION.get("https://data-api.binance.vision/api/v3/klines", timeout=5,
+                        params={"symbol": symbol, "interval": "1m", "limit": 1000,
+                                "startTime": (publicado_ms // 60000 - 1) * 60000})
+        if r.status_code == 400:      # símbolo inexistente
+            return False, None, None
+        r.raise_for_status()
+        velas = r.json()
+        antes, ahora = float(velas[0][4]), float(velas[-1][4])
+        return True, ahora, (ahora / antes - 1) * 100
+    except Exception as e:
+        print(f"  ⚠ anuncios: sin precio de {symbol}: {e}")
+        return True, None, None
+
+
+def avisar_anuncios(last_seen, history_ok):
+    """Avisa por Telegram los anuncios recientes que no se avisaron. Nunca corta el scan."""
+    if not ANUNCIOS_ENABLED:
+        return
+    try:
+        for a in fetch_anuncios():
+            edad = time.time() / 60 - a["publicado_ms"] / 60000
+            if edad > ANUNCIOS_MAX_AGE_MIN:
+                continue
+            reciente = edad <= ANUNCIOS_MAX_AGE_SIN_HISTORIAL_MIN
+            filas = []
+            for moneda in a["monedas"]:
+                symbol = f"{moneda}USDT"
+                if (symbol, a["tipo"]) in last_seen:
+                    continue
+                existe, precio, pct = _precio_desde(symbol, a["publicado_ms"])
+                if existe:
+                    filas.append((symbol, precio, pct))
+            if not filas:
+                continue
+            # La marca va ANTES del envío: si no se puede grabar, mandar lo repetiría en cada run.
+            marcado = history_ok and insert_history(
+                [{"symbol": f[0], "history_tf": a["tipo"]} for f in filas])
+            if not marcado and not reciente:
+                print(f"  ⚠ anuncios: {a['tipo']} {a['monedas']} no enviado (sin historial)")
+                continue
+            titulo, dato = ANUNCIOS_TEXTO[a["tipo"]]
+            hora = datetime.fromtimestamp(a["publicado_ms"] / 1000, timezone.utc).strftime("%H:%M UTC")
+            lineas = [titulo, f"Publicado hace {edad:.0f} min ({hora})"]
+            for symbol, precio, pct in filas:
+                detalle = f" 💰 {precio:.6g} ({pct:+.1f}% desde el anuncio)" if precio else ""
+                lineas.append(f"  - {tradingview_link(symbol, '5m')}{detalle}")
+            lineas += [dato, f"https://www.binance.com/en/support/announcement/detail/{a['code']}"]
+            texto = "\n".join(lineas)
+            try:
+                send_telegram(texto)
+            except Exception:
+                time.sleep(3)
+                send_telegram(texto)
+            print(f"  anuncio enviado: {a['tipo']} {', '.join(f[0] for f in filas)}")
+    except Exception as e:
+        print(f"  ⚠ anuncios: error: {e}")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -2074,6 +2194,8 @@ def main():
     counts_history, last_seen, history_ok = fetch_history()
     if not history_ok:
         print("  ⚠ historial ilegible → este run NO manda BEST (sin cooldowns se repetirían)")
+    # Antes del scan: acá cada minuto cuenta
+    avisar_anuncios(last_seen, history_ok)
     tasks = [(sym, tf) for sym in pairs for tf in INTERVALS]
     per_symbol = {sym: {} for sym in pairs}
     candidates = []
